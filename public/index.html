@@ -1,0 +1,94 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#234b40">
+  <title>Çay · Play with friends</title>
+  <link rel="stylesheet" href="/style.css">
+  <script type="module" src="/game.js"></script>
+</head>
+<body>
+<main id="cay-table">
+  <header class="cay-head">
+    <div class="cay-brand">
+      <h1>Çay</h1>
+      <button type="button" class="cay-pot-button" id="pot" aria-label="Drag the teapot onto a glass to pour" hidden><span class="cay-pot" aria-hidden="true"><i></i><b></b></span></button>
+    </div>
+    <p id="tea-note" role="status"></p>
+    <div class="room-meta" hidden></div>
+  </header>
+  <p id="error" role="alert" hidden></p>
+  <section id="entry">
+    <form id="create" class="entry-card">
+      <h2>Host a game</h2>
+      <label>Your name<input name="name" maxlength="24" autocomplete="nickname" required></label>
+      <div class="form-row">
+        <label>Seats<select name="capacity"><option value="1">1 · Practice</option><option>2</option><option>3</option><option selected>4</option></select></label>
+        <label>Opponents<select name="opponents"><option value="friends">Friends</option><option value="bots">Practice bots</option></select></label>
+        <label>Turn clock<select name="limit"><option value="0">No timer</option><option value="30">30 seconds</option><option value="60" selected>60 seconds</option><option value="90">90 seconds</option><option value="120">120 seconds</option></select></label>
+      </div>
+      <button class="cay-primary">Create room</button>
+    </form>
+    <form id="join" class="entry-card">
+      <h2>Join friends</h2>
+      <label>Your name<input name="name" maxlength="24" autocomplete="nickname" required></label>
+      <label>Room code<input name="code" maxlength="6" pattern="[a-fA-F0-9]{6}" autocapitalize="characters" required></label>
+      <button>Join room</button>
+    </form>
+  </section>
+  <section id="room" hidden>
+    <div class="cay-players" id="players" aria-label="Players"></div>
+    <section id="lobby" class="entry-card" hidden>
+      <h2>Take a seat</h2><p id="lobby-status"></p><p id="invite-note"></p>
+      <label>Invite link<input readonly id="invite"></label>
+      <button class="cay-primary" id="start" type="button">Start round</button>
+    </section>
+    <div id="match" hidden>
+      <section class="cay-tabletop" aria-label="Shared table">
+        <div class="cay-board-head">
+          <div class="turn-heading"><span id="turn"></span><strong id="opening" hidden></strong></div>
+          <span id="last" hidden></span><strong id="clock"></strong>
+          <div class="cay-actions">
+            <button type="button" id="undo">Undo</button>
+            <button type="button" class="cay-primary" id="commit">Done</button>
+          </div>
+        </div>
+        <div class="field">
+          <div class="cay-board" id="board" aria-label="Sets on the table" tabindex="0" aria-keyshortcuts="Enter"></div>
+          <button type="button" class="draw-pile" id="draw">
+            <span class="pile-art" aria-hidden="true"><i></i><b></b><em></em></span>
+            <strong id="draw-label">Draw tile</strong><small id="pool"></small>
+          </button>
+        </div>
+        <div class="cay-board-footer"><p id="table-note" role="status"></p></div>
+      </section>
+      <section class="cay-rack" aria-label="Your rack">
+        <div class="cay-hand" id="hand"></div>
+        <div class="cay-rack-controls">
+          <div class="cay-sort" role="group" aria-label="Sort rack">
+            <button type="button" data-sort="color" aria-pressed="true" aria-label="Sort by color" title="Sort by color">
+              <span class="sort-faces" aria-hidden="true">
+                <span class="cay-tile" data-color="ink">●</span>
+                <span class="cay-tile" data-color="red">▲</span>
+                <span class="cay-tile" data-color="blue">◆</span>
+                <span class="cay-tile" data-color="gold">■</span>
+              </span>
+            </button>
+            <button type="button" data-sort="number" aria-pressed="false" aria-label="Sort by number" title="Sort by number">
+              <span class="sort-faces" aria-hidden="true">
+                <span class="cay-tile" data-color="ink">1</span>
+                <span class="cay-tile" data-color="ink">2</span>
+                <span class="cay-tile" data-color="ink">3</span>
+              </span>
+            </button>
+          </div>
+          <button type="button" id="target" hidden>Add to a set</button>
+        </div>
+      </section>
+      <section id="results" class="entry-card" hidden><h2 id="winner"></h2><ul id="scores"></ul><button class="cay-primary" id="rematch" type="button">Play again</button></section>
+    </div>
+  </section>
+</main>
+</body>
+</html>
