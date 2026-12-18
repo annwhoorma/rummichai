@@ -10,8 +10,10 @@ let state, seat, events;
 let selection = [];
 let sorting = 'color';
 let targeting = false;
-let busy = false;
+let busy = null;
 let gesture;
+let pendingDrop;
+let queuedDrop;
 let landing = new Map();
 let displayedTea;
 let teaInitialized = false;
@@ -85,31 +87,51 @@ for (const form of [$('create'), $('join')]) {
 async function action(type, extras = {}) {
   const passive = type === 'lift';
   if (!state || (!passive && busy)) return;
-  if (!passive) busy = true;
+  const request = { type };
+  if (!passive) busy = request;
   try {
     const result = await post('/action?code=' + seat.code, { type, revision: state.revision, turn: state.turn, ...extras }, seat.token);
     if (!passive && result.state.revision > state.revision) receive(result.state);
   } catch (problem) {
     if (!passive) {
-      landing.clear();
-      error(problem.message);
+      if (busy === request) {
+        if (pendingDrop) {
+          finishPendingDrop();
+          discardQueuedDrop();
+          render();
+        }
+        error(problem.message);
+      }
     }
   } finally {
-    if (!passive) busy = false;
+    if (!passive && busy === request) {
+      busy = null;
+      flushQueuedDrop();
+    }
   }
 }
 
 function receive(next) {
   if (state && next.revision < state.revision) return;
-  if (next.turn !== state?.turn || next.phase !== state?.phase) {
+  const changedTurn = next.turn !== state?.turn || next.phase !== state?.phase;
+  const rebuild = !state || changedTurn || next.revision !== state.revision;
+  if (changedTurn) {
     cancelGesture(false);
     selection = [];
     targeting = false;
   }
+  if (pendingDrop && rebuild) {
+    finishPendingDrop();
+    // The server has acknowledged the move. A late HTTP reply must not block a new drag.
+    if (busy?.type === 'place' || busy?.type === 'return') busy = null;
+  }
+  const playersChanged = !state || changedTurn ||
+    JSON.stringify(next.players) !== JSON.stringify(state.players) || next.teaNote?.id !== state.teaNote?.id;
   state = next;
   const available = new Set([...state.rack, ...state.board.flatMap(set => set.tiles)].map(tile => tile.id));
   selection = selection.filter(id => available.has(id));
-  render();
+  render({ rebuild, playersChanged });
+  if (rebuild) flushQueuedDrop();
 }
 
 function tileNode(tile, interactive) {
@@ -128,7 +150,8 @@ function tileNode(tile, interactive) {
   mark.setAttribute('aria-hidden', 'true');
   node.append(value, mark);
   if (state.active !== state.you && state.held.includes(tile.id)) node.classList.add('is-remote-held');
-  if (gesture?.started && selection.includes(tile.id)) node.classList.add('is-drag-source');
+  if ((gesture?.started && selection.includes(tile.id)) || pendingDrop?.ids.includes(tile.id) ||
+      queuedDrop?.ids.includes(tile.id)) node.classList.add('is-drag-source');
   return node;
 }
 
@@ -177,16 +200,20 @@ function renderPlayers() {
   if (freshPour) showPour(note);
 }
 
-function render({ sortingRack = false } = {}) {
+function render({ sortingRack = false, rebuild = true, playersChanged = true } = {}) {
   const board = $('board');
   const hand = $('hand');
   const focused = document.activeElement?.dataset.piece;
   const playing = state.phase === 'playing';
   const mine = Boolean(state.status);
-  const old = new Map([...board.querySelectorAll('[data-piece]'), ...hand.querySelectorAll('[data-piece]')]
-    .map(node => [node.dataset.piece, node.getBoundingClientRect()]));
-  for (const [id, rect] of landing) old.set(id, rect);
-  landing.clear();
+  const old = new Map();
+  if (rebuild) {
+    for (const node of [...board.querySelectorAll('[data-piece]'), ...hand.querySelectorAll('[data-piece]')]) {
+      old.set(node.dataset.piece, node.getBoundingClientRect());
+    }
+    for (const [id, rect] of landing) old.set(id, rect);
+    landing.clear();
+  }
   $('entry').hidden = true;
   $('room').hidden = false;
   $('lobby').hidden = state.phase !== 'lobby';
@@ -195,7 +222,7 @@ function render({ sortingRack = false } = {}) {
   roomMeta.hidden = false;
   $('pot').hidden = false;
   roomMeta.textContent = 'Room ' + state.code;
-  renderPlayers();
+  if (playersChanged) renderPlayers();
   if (state.phase === 'lobby') {
     $('lobby-status').textContent = state.players.length + ' of ' + state.capacity + ' seats filled · ' +
       (state.limit ? state.limit + ' seconds per turn' : 'No timer');
@@ -210,32 +237,40 @@ function render({ sortingRack = false } = {}) {
     return;
   }
   board.classList.toggle('is-targeting', targeting);
-  board.replaceChildren(...state.board.map(set => {
-    const node = element('div', 'cay-set');
-    node.dataset.key = set.key;
-    node.classList.toggle('is-last', state.last?.keys.includes(set.key) ?? false);
-    node.classList.toggle('is-draft', set.draft);
-    node.classList.toggle('is-incomplete', set.invalid);
-    const editable = mine && (!state.status.opening || set.draft);
-    node.setAttribute('role', 'group');
-    node.setAttribute('aria-label', set.invalid ? 'Incomplete set' : 'Set of ' + set.tiles.length + ' tiles');
-    node.append(...set.tiles.map(tile => tileNode(tile, editable)));
-    return node;
-  }));
-  hand.replaceChildren(...sortedRack().map(tile => tileNode(tile, mine)));
-  if (!reducedMotion.matches && !gesture?.started) {
-    const shifts = [...board.querySelectorAll('[data-piece]'), ...hand.querySelectorAll('[data-piece]')].map(node => {
-      const previous = old.get(node.dataset.piece);
-      const next = node.getBoundingClientRect();
-      return [node, previous ? previous.left - next.left : 0, previous ? previous.top - next.top : 0];
-    });
-    for (const [node, x, y] of shifts) {
-      if (sortingRack && hand.contains(node)) glide(node, x, y);
-      else settle(node, x, y);
+  if (rebuild) {
+    board.replaceChildren(...state.board.map(set => {
+      const node = element('div', 'cay-set');
+      node.dataset.key = set.key;
+      node.classList.toggle('is-last', state.last?.keys.includes(set.key) ?? false);
+      node.classList.toggle('is-draft', set.draft);
+      node.classList.toggle('is-incomplete', set.invalid);
+      const editable = mine && (!state.status.opening || set.draft);
+      node.setAttribute('role', 'group');
+      node.setAttribute('aria-label', set.invalid ? 'Incomplete set' : 'Set of ' + set.tiles.length + ' tiles');
+      node.append(...set.tiles.map(tile => tileNode(tile, editable)));
+      return node;
+    }));
+    hand.replaceChildren(...sortedRack().map(tile => tileNode(tile, mine)));
+    if (!reducedMotion.matches && !gesture?.started) {
+      const shifts = [...board.querySelectorAll('[data-piece]'), ...hand.querySelectorAll('[data-piece]')].map(node => {
+        const previous = old.get(node.dataset.piece);
+        const next = node.getBoundingClientRect();
+        return [node, previous ? previous.left - next.left : 0, previous ? previous.top - next.top : 0];
+      });
+      for (const [node, x, y] of shifts) {
+        if (sortingRack && hand.contains(node)) glide(node, x, y);
+        else settle(node, x, y);
+      }
     }
-  }
-  if (focused && document.activeElement === document.body) {
-    root.querySelector('button[data-piece="' + focused + '"]')?.focus({ preventScroll: true });
+    if (focused && document.activeElement === document.body) {
+      root.querySelector('button[data-piece="' + focused + '"]')?.focus({ preventScroll: true });
+    }
+  } else {
+    // Lift and tea updates share the revision with the current table. Keep the existing
+    // interactive tiles in place so a remote event cannot interrupt a drag animation.
+    for (const node of board.querySelectorAll('[data-piece]')) {
+      node.classList.toggle('is-remote-held', !mine && state.held.includes(node.dataset.piece));
+    }
   }
   const actor = state.players.find(player => player.id === state.active);
   $('turn').textContent = playing ? (mine ? 'Your turn' : actor.name + '’s turn') : 'Round complete';
@@ -347,13 +382,8 @@ function glide(node, x, y) {
 
 function settle(node, x, y) {
   if (Math.hypot(x, y) < 1) return;
-  // Underdamped displacement with a finite tail, sampled for the browser compositor.
-  const keyframes = Array.from({ length: 19 }, (_, index) => {
-    const time = index / 18;
-    const displacement = time === 1 ? 0 : Math.exp(-7 * time) * (Math.cos(11 * time) + 7 / 11 * Math.sin(11 * time));
-    return { translate: (x * displacement) + 'px ' + (y * displacement) + 'px' };
-  });
-  node.animate(keyframes, { duration: 330 });
+  node.animate([{ translate: x + 'px ' + y + 'px' }, { translate: '0px 0px' }],
+    { duration: 190, easing: 'cubic-bezier(.2,.8,.25,1)' });
 }
 
 function isSet(tiles) {
@@ -408,7 +438,7 @@ async function place(target, before) {
   const ids = [...selection];
   selection = [];
   targeting = false;
-  render();
+  syncSelection();
   await action('place', { ids, target, before });
 }
 
@@ -420,17 +450,29 @@ function dropTarget(x, y) {
     const valid = returning.length && returning.every(id => state.returnable?.includes(id));
     return valid ? { rack: returning } : null;
   }
-  if (!node?.closest('#board')) {
-    if (!node?.closest('.field') || node.closest('#draw')) return null;
-    return {};
-  }
-  const set = node.closest('[data-key]');
-  if (!set) return {};
-  const data = state.board.find(item => item.key === set.dataset.key);
-  const box = set.getBoundingClientRect();
-  const edge = !node.closest('[data-piece]') && (x < box.left + 7 || x > box.right - 7);
-  if (edge || (state.status.opening && !data.draft) || selection.every(id => data.tiles.some(tile => tile.id === id))) {
-    return { before: x < box.left + box.width / 2 ? data.key : set.nextElementSibling?.dataset.key };
+  if (!node?.closest('.field') || node.closest('#draw')) return null;
+  const board = $('board');
+  const bounds = board.getBoundingClientRect();
+  if (x < bounds.left - 10 || x > bounds.right + 10 || y < bounds.top - 10 || y > bounds.bottom + 10) return null;
+
+  // Use set geometry, not an individual tile's animated position or the thin border.
+  // A small margin lets a tile snap to a sequence even if released just beside it.
+  const candidates = [...board.children].map(element => {
+    const rect = element.getBoundingClientRect();
+    const dx = Math.max(rect.left - x, 0, x - rect.right);
+    const dy = Math.max(rect.top - y, 0, y - rect.bottom);
+    return { element, rect, distance: Math.hypot(dx, dy) };
+  }).filter(candidate => candidate.distance <= 12).sort((a, b) => a.distance - b.distance);
+  const nearest = candidates[0];
+  if (!nearest) return {};
+  const { element, rect } = nearest;
+  const data = state.board.find(item => item.key === element.dataset.key);
+  if (!data) return {};
+  const locked = state.status.opening && !data.draft;
+  const sameSet = selection.every(id => data.tiles.some(tile => tile.id === id));
+  const between = nearest.distance > 0 && candidates[1] && Math.abs(candidates[1].distance - nearest.distance) < 3;
+  if (locked || sameSet || between) {
+    return { before: x < rect.left + rect.width / 2 ? data.key : element.nextElementSibling?.dataset.key };
   }
   return { target: data.key };
 }
@@ -459,45 +501,101 @@ function markGestureTarget(drag) {
   else markDrop(dropTarget(drag.pointerX, drag.pointerY));
 }
 
-function springGhost(time) {
-  if (!gesture?.ghost) return;
-  const drag = gesture;
-  const dt = Math.min(0.025, drag.time ? (time - drag.time) / 1000 : 1 / 60);
-  drag.time = time;
-  if (reducedMotion.matches) {
-    drag.x = drag.pointerX;
-    drag.y = drag.pointerY;
-  } else {
-    drag.vx += ((drag.pointerX - drag.x) * 950 - drag.vx * 53) * dt;
-    drag.vy += ((drag.pointerY - drag.y) * 950 - drag.vy * 53) * dt;
-    drag.x += drag.vx * dt;
-    drag.y += drag.vy * dt;
-  }
-  const angle = reducedMotion.matches ? 0 : Math.max(-7, Math.min(7, drag.vx / 110));
-  drag.ghost.style.transform = 'translate3d(' + (drag.x - 22) + 'px,' + (drag.y - 27) + 'px,0) rotate(' + (drag.tea ? angle + 13 : angle) + 'deg)';
-  drag.frame = requestAnimationFrame(springGhost);
+function moveGhost(drag) {
+  if (!drag.ghost) return;
+  const x = drag.pointerX - drag.offsetX;
+  const y = drag.pointerY - drag.offsetY;
+  drag.ghost.style.transform = 'translate3d(' + x + 'px,' + y + 'px,0)' +
+    (drag.tea ? ' rotate(13deg)' : '');
 }
 
-function cancelGesture(clearLift = true) {
+function finishPendingDrop() {
+  pendingDrop?.ghost.remove();
+  pendingDrop = null;
+  markDrop(null);
+  root.querySelectorAll('.is-drag-source').forEach(node => {
+    const id = node.dataset.piece;
+    if (!(gesture?.started && selection.includes(id)) && !queuedDrop?.ids.includes(id)) {
+      node.classList.remove('is-drag-source');
+    }
+  });
+}
+
+function discardQueuedDrop() {
+  queuedDrop?.ghost.remove();
+  queuedDrop = null;
+}
+
+function submitDrop(drop, ids, ghost, rects, turn) {
+  const request = { drop, ids, ghost, rects, turn };
+  if (busy) {
+    queuedDrop = request;
+    return;
+  }
+  pendingDrop = request;
+  landing = new Map(rects);
+  if (drop.rack) action('return', { ids: drop.rack });
+  else action('place', { ids, target: drop.target, before: drop.before });
+}
+
+function flushQueuedDrop() {
+  if (!queuedDrop || busy) return;
+  const { drop, ids, ghost, rects, turn } = queuedDrop;
+  queuedDrop = null;
+  if (state?.turn !== turn || !state.status) {
+    ghost.remove();
+    render();
+    return;
+  }
+  submitDrop(drop, ids, ghost, rects, turn);
+}
+
+function tileUnderPointer(event) {
+  const visible = event.target.closest('button[data-tile]');
+  if (visible && !visible.classList.contains('is-drag-source')) return visible;
+  if (!event.target.closest('.cay-rack, #board')) return null;
+  // A settling tile's visible face may briefly be outside its final hit area.
+  // Allow the vacant final slot to be grabbed too, so quick consecutive drags work.
+  for (const node of root.querySelectorAll('button[data-tile]:not(.is-drag-source)')) {
+    if (!node.getAnimations().length) continue;
+    const rect = node.getBoundingClientRect();
+    const [dx = 0, dy = 0] = getComputedStyle(node).translate.split(' ').map(value => parseFloat(value) || 0);
+    if (event.clientX >= rect.left - dx && event.clientX <= rect.right - dx &&
+        event.clientY >= rect.top - dy && event.clientY <= rect.bottom - dy) return node;
+  }
+  return null;
+}
+
+function cancelGesture(clearLift = true, keepGhost = false) {
   if (!gesture) return;
   const started = !gesture.tea && (gesture.started || gesture.held);
   clearTimeout(gesture.timer);
-  cancelAnimationFrame(gesture.frame);
-  gesture.ghost?.remove();
+  if (!keepGhost) gesture.ghost?.remove();
   gesture = null;
-  markDrop(null);
+  if (!keepGhost) {
+    markDrop(null);
+    root.querySelectorAll('.is-drag-source').forEach(node => {
+      if (!pendingDrop?.ids.includes(node.dataset.piece) && !queuedDrop?.ids.includes(node.dataset.piece)) {
+        node.classList.remove('is-drag-source');
+      }
+    });
+  }
   markCup();
-  root.querySelectorAll('.is-drag-source').forEach(node => node.classList.remove('is-drag-source'));
   if (clearLift && started) action('lift', { ids: [] });
 }
 
 root.addEventListener('pointerdown', event => {
   const tea = event.target.closest('#pot');
-  const node = tea ?? event.target.closest('button[data-tile]');
-  if (!node || (!tea && !state?.status) || gesture || event.button !== 0 || busy) return;
+  const node = tea ?? tileUnderPointer(event);
+  const placing = busy?.type === 'place' || busy?.type === 'return';
+  if (!node || (!tea && !state?.status) || gesture || event.button !== 0 ||
+      queuedDrop || (busy && (!placing || tea))) return;
   node.focus({ preventScroll: true });
+  const rect = node.getBoundingClientRect();
   gesture = { tea: Boolean(tea), id: node.dataset.tile, pointer: event.pointerId, x: event.clientX, y: event.clientY,
-    pointerX: event.clientX, pointerY: event.clientY, vx: 0, vy: 0 };
+    pointerX: event.clientX, pointerY: event.clientY,
+    offsetX: Math.max(0, Math.min(rect.width, event.clientX - rect.left)),
+    offsetY: Math.max(0, Math.min(rect.height, event.clientY - rect.top)) };
   // Capture on the stable root so incoming room events cannot interrupt the gesture.
   root.setPointerCapture(event.pointerId);
   if (tea) return;
@@ -514,32 +612,47 @@ function trackGesture(event) {
   if (!drag.started && (drag.tea || !targeting) && Math.hypot(event.clientX - drag.x, event.clientY - drag.y) > 8) {
     clearTimeout(drag.timer);
     drag.started = true;
-    if (event.type === 'pointerup') {
-      drag.x = drag.pointerX;
-      drag.y = drag.pointerY;
-    }
     if (drag.tea) {
       drag.ghost = element('div', 'drag-ghost tea-ghost');
       drag.ghost.setAttribute('aria-hidden', 'true');
       drag.ghost.append($('pot').querySelector('.cay-pot').cloneNode(true));
       root.append(drag.ghost);
+      drag.offsetX = 22;
+      drag.offsetY = 27;
+      moveGhost(drag);
       markGestureTarget(drag);
-      springGhost(performance.now());
       return;
     }
     if (!selection.includes(drag.id)) selection = [drag.id];
     const tiles = [...state.rack, ...state.board.flatMap(set => set.tiles)];
     drag.ghost = element('div', 'drag-ghost');
     drag.ghost.setAttribute('aria-hidden', 'true');
-    drag.ghost.append(...selection.map(id => tileNode(tiles.find(tile => tile.id === id), false)));
+    const originalTiles = selection.map(id => root.querySelector('[data-tile="' + id + '"]'));
+    const grabbedIndex = selection.indexOf(drag.id);
+    // Match the source tiles' actual width and keep the grabbed tile under the pointer.
+    const gap = 4;
+    const sizes = originalTiles.map(node => node.getBoundingClientRect());
+    drag.offsetX += sizes.slice(0, grabbedIndex).reduce((sum, size) => sum + size.width + gap, 0);
+    selection.forEach((id, index) => {
+      const tile = tileNode(tiles.find(tile => tile.id === id), false);
+      tile.style.width = sizes[index].width + 'px';
+      tile.style.height = sizes[index].height + 'px';
+      tile.style.minHeight = '0';
+      drag.ghost.append(tile);
+    });
     drag.ghost.querySelectorAll('.is-drag-source').forEach(node => node.classList.remove('is-drag-source'));
     root.append(drag.ghost);
-    root.querySelectorAll('button[data-tile]').forEach(node => node.classList.toggle('is-drag-source', selection.includes(node.dataset.tile)));
+    root.querySelectorAll('button[data-tile]').forEach(node => {
+      const id = node.dataset.tile;
+      node.classList.toggle('is-drag-source', selection.includes(id) || Boolean(pendingDrop?.ids.includes(id)));
+    });
     syncSelection();
     if (event.type === 'pointermove') action('lift', { ids: selection });
-    springGhost(performance.now());
   }
-  if (drag.started) markGestureTarget(drag);
+  if (drag.started) {
+    moveGhost(drag);
+    markGestureTarget(drag);
+  }
 }
 root.addEventListener('pointermove', trackGesture);
 root.addEventListener('pointerup', event => {
@@ -555,14 +668,14 @@ root.addEventListener('pointerup', event => {
   const drop = started ? dropTarget(event.clientX, event.clientY) : null;
   if (drop) {
     const rects = [...ghost.children].map(node => [node.dataset.piece, node.getBoundingClientRect()]);
-    cancelGesture(false);
-    if (drop.rack) {
-      selection = [];
-      targeting = false;
-      render();
-      action('return', { ids: drop.rack });
-    } else place(drop.target, drop.before);
-    landing = new Map(rects);
+    // Keep the lifted tiles at the release point until the authoritative update arrives.
+    const ids = [...selection];
+    const turn = state.turn;
+    cancelGesture(false, true);
+    selection = [];
+    targeting = false;
+    syncSelection();
+    submitDrop(drop, ids, ghost, rects, turn);
   } else {
     const rects = started ? [...ghost.children].map(node => [node.dataset.piece, node.getBoundingClientRect()]) : [];
     cancelGesture();
@@ -585,10 +698,10 @@ root.addEventListener('click', event => {
   const tile = event.target.closest('button[data-tile]');
   if (tile && event.detail === 0) choose(tile.dataset.tile);
   const sort = event.target.closest('[data-sort]');
-  if (sort && sorting !== sort.dataset.sort) {
+  if (sort && !busy && !gesture && sorting !== sort.dataset.sort) {
     sorting = sort.dataset.sort;
     root.querySelectorAll('[data-sort]').forEach(button => button.setAttribute('aria-pressed', button === sort));
-    render({ sortingRack: true });
+    render({ sortingRack: true, playersChanged: false });
   }
 });
 function clearSelection() {

@@ -340,3 +340,12 @@ body { margin:0; }
 #cay-table .cay-option[aria-selected=true] { background: var(--field-chosen); }
 #cay-table .cay-option[aria-selected=true]::after { content: "✓"; color: var(--accent); }
 #cay-table .cay-option.is-current { outline: 1px solid var(--accent); outline-offset: -1px; background: var(--field-hover); }
+
+#cay-table .drag-ghost { gap:4px; }
+#cay-table .drag-ghost .cay-tile { flex:none; }
+#cay-table .cay-set.is-drop-target {
+  outline:2px solid #d5f5df;
+  outline-offset:2px;
+  background:#527967;
+  box-shadow:inset 0 0 0 2px #c3e7d044;
+}
